@@ -30,7 +30,7 @@ public:
 
     // changes movement operator.
     // guards against something like x = std::move(x) just in case
-    // wipe() ensures that the current data is properly wiped, so no traces remain of pervious data.
+    // wipe() ensures that the current data is properly wiped, so no traces remain of previous data.
     SecretString& operator=(SecretString&& other) noexcept {
         if (this == &other) return *this;
         wipe();

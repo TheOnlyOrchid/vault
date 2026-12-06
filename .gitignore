@@ -44,6 +44,14 @@
 /CMakePresets.json
 
 /.idea
+/.work-tools/
+/build/
+__pycache__/
+*.egg-info/
+/dist/
+/sync-data/
+vault.dat*
+*.device
 /setup_vcpkg.bat
 
 Design Docs

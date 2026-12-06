@@ -61,6 +61,7 @@ struct VaultMetadata {
 };
 
 struct VaultData {
+    std::uint32_t kdf_iterations = 600000;
     std::vector<unsigned char> salt;
     VaultMetadata metadata;
     std::vector<Entry> entries;

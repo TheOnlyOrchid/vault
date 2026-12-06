@@ -386,49 +386,53 @@ void deserializeVault(const json& root, vault::VaultData& vault) {
 VaultFileStore::VaultFileStore(std::string dataFile)
     : data_file_(std::move(dataFile)) {}
 
+void VaultFileStore::decode(const std::vector<unsigned char>& blob, const SecretString& masterPassword, vault::VaultData& vault) {
+    const auto pwView = masterPassword.view();
+    if (blob.size() < kVaultHeaderSize || readU32BE(blob, 20) == 0 || readU32BE(blob, 20) > 10000000) {
+        throw std::runtime_error("Vault blob too small");
+    }
+
+    const std::vector fileSalt(blob.begin() + 32, blob.begin() + 32 + kSaltLength);
+
+    std::vector<unsigned char> iv;
+    std::vector<unsigned char> tag;
+    std::vector<unsigned char> ciphertext;
+    std::uint32_t fileIterations = 0;
+
+    vault.kdf_iterations = readU32BE(blob, 20);
+    vault.key = CryptoUtils::deriveKey(
+        std::span(reinterpret_cast<const unsigned char*>(pwView.data()), pwView.size()),
+        fileSalt,
+        static_cast<int>(readU32BE(blob, 20)));
+
+    parseBlob(blob, fileIterations, vault.salt, iv, tag,
+        std::span<const unsigned char>(vault.key.data(), vault.key.size()), ciphertext);
+
+    const secure::SecureBytes plaintext = CryptoUtils::decryptRaw(ciphertext,
+        std::span<const unsigned char>(vault.key.data(), vault.key.size()),
+        iv,
+        tag);
+
+    if (plaintext.empty()) {
+        throw std::runtime_error("Vault payload is empty");
+    }
+
+    const char* plaintextBegin = reinterpret_cast<const char*>(plaintext.data());
+    const char* plaintextEnd = plaintextBegin + plaintext.size();
+    deserializeVault(json::parse(plaintextBegin, plaintextEnd), vault);
+
+}
+
 void VaultFileStore::openOrCreate(const SecretString& masterPassword, vault::VaultData& vault) const {
     const auto pwView = masterPassword.view();
     if (pwView.empty()) {
         throw std::runtime_error("Master password cannot be empty");
     }
 
-    if (FileUtils::fileExists(data_file_)) {
+    if (std::filesystem::exists(data_file_)) {
         const std::vector<unsigned char> blob = FileUtils::readFileBytes(data_file_);
 
-        if (blob.size() < 48) {
-            throw std::runtime_error("Vault blob too small");
-        }
-
-        const std::vector fileSalt(blob.begin() + 32, blob.begin() + 32 + kSaltLength);
-
-        std::vector<unsigned char> iv;
-        std::vector<unsigned char> tag;
-        std::vector<unsigned char> ciphertext;
-        std::uint32_t fileIterations = 0;
-
-        vault.key = CryptoUtils::deriveKey(
-            std::span(reinterpret_cast<const unsigned char*>(pwView.data()), pwView.size()),
-            fileSalt,
-            static_cast<int>(readU32BE(blob, 20)));
-
-        parseBlob(blob, fileIterations, vault.salt, iv, tag,
-            std::span<const unsigned char>(vault.key.data(), vault.key.size()), ciphertext);
-
-        const secure::SecureBytes plaintext = CryptoUtils::decryptRaw(ciphertext,
-            std::span<const unsigned char>(vault.key.data(), vault.key.size()),
-            iv,
-            tag);
-
-        if (plaintext.empty()) {
-            throw std::runtime_error("Vault payload is empty");
-        }
-
-        const char* plaintextBegin = reinterpret_cast<const char*>(plaintext.data());
-        const char* plaintextEnd = plaintextBegin + plaintext.size();
-        deserializeVault(json::parse(plaintextBegin, plaintextEnd), vault);
-
-        vault.metadata.last_opened_at = vault::nowEpochSeconds();
-        save(vault);
+        decode(blob, masterPassword, vault);
         return;
     }
 
@@ -472,7 +476,7 @@ void VaultFileStore::save(const vault::VaultData& vault) const {
     plaintextBytes.clear();
 
     const std::vector<unsigned char> blob = buildBlob(
-        kKdfIterations,
+        vault.kdf_iterations,
         vault.salt,
         iv,
         tag,
@@ -494,13 +498,13 @@ void VaultFileStore::rekey(const SecretString& currentMasterPassword, const Secr
         throw std::runtime_error("New master password cannot be empty");
     }
 
-    if (!FileUtils::fileExists(data_file_))
+    if (!std::filesystem::exists(data_file_))
     {
         throw std::runtime_error("Attempted to change the master password of a vault that doesnt exist");
     }
 
     const std::vector<unsigned char> blob = FileUtils::readFileBytes(data_file_);
-    if (blob.size() < 48) {
+    if (blob.size() < kVaultHeaderSize || readU32BE(blob, 20) == 0 || readU32BE(blob, 20) > 10000000) {
         throw std::runtime_error("Vault blob too small");
     }
 
@@ -536,11 +540,12 @@ void VaultFileStore::rekey(const SecretString& currentMasterPassword, const Secr
 
     deserializeVault(json::parse(plaintextBegin, plaintextEnd), rekeyedVault);
 
+    rekeyedVault.kdf_iterations = kKdfIterations;
     rekeyedVault.salt = CryptoUtils::generateRandom(kSaltLength);
     rekeyedVault.key = CryptoUtils::deriveKey(
         std::span(reinterpret_cast<const unsigned char*>(newPwView.data()), newPwView.size()),
         rekeyedVault.salt,
-        static_cast<int>(readU32BE(blob, 20)));
+        kKdfIterations);
 
     const auto now = vault::nowEpochSeconds();
     rekeyedVault.metadata.last_opened_at = now;

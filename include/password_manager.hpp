@@ -11,7 +11,9 @@
 
 class PasswordManager {
 public:
-    PasswordManager();
+    explicit PasswordManager(std::string path = "vault.dat");
+    void setTotp(const std::string& service, const SecretString& seed);
+    std::string totp(const std::string& service, std::uint64_t epoch) const;
 
     bool initialize(const SecretString& masterPassword);
     void addPassword(const std::string& service, const SecretString& password);
@@ -32,8 +34,8 @@ public:
 private:
     vault::Entry* findPasswordEntry(const std::string& service);
     const vault::Entry* findPasswordEntry(const std::string& service) const;
-    vault::Field* findPasswordField(vault::Entry& entry);
-    const vault::Field* findPasswordField(const vault::Entry& entry) const;
+    static vault::Field* findPasswordField(vault::Entry& entry);
+    static const vault::Field* findPasswordField(const vault::Entry& entry) ;
 
     mutable std::mutex data_mutex_;
     vault::VaultData vault_;

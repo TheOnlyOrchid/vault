@@ -21,8 +21,6 @@ public:
 
     static std::vector<unsigned char> hexToBytes(const std::string& hex);
 
-    static secure::SecureBytes hexToSecureBytes(const std::string& hex);
-
     static secure::SecureBytes encryptRaw(std::span<const unsigned char> plaintext,
         std::span<const unsigned char> key,
         const std::vector<unsigned char>& iv,
@@ -32,10 +30,4 @@ public:
         std::span<const unsigned char> key,
         const std::vector<unsigned char>& iv,
         const std::vector<unsigned char>& tag);
-
-    static std::string encrypt(std::span<const unsigned char> plaintext,
-        std::span<const unsigned char> key);
-
-    static secure::SecureBytes decryptToBytes(const std::string& encryptedHex,
-        std::span<const unsigned char> key);
 };

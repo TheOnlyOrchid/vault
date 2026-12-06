@@ -5,13 +5,15 @@
 #include <string_view>
 #include <utility>
 
-PasswordManager::PasswordManager()
-    : file_store_("vault.dat") {}
+PasswordManager::PasswordManager(std::string path)
+    : file_store_(std::move(path)) {}
 
 bool PasswordManager::initialize(const SecretString& masterPassword) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     try {
-        file_store_.openOrCreate(masterPassword, vault_);
+        vault::VaultData loaded;
+        file_store_.openOrCreate(masterPassword, loaded);
+        vault_ = std::move(loaded);
         return true;
     }
     catch (const std::exception& e) {
@@ -26,6 +28,7 @@ void PasswordManager::addPassword(const std::string& service, const SecretString
         throw std::runtime_error("Service must not be empty");
     }
 
+    auto previous = vault_;
     vault::Entry* entry = findPasswordEntry(service);
     const std::uint64_t now = vault::nowEpochSeconds();
     const auto pwView = password.view();
@@ -83,19 +86,20 @@ void PasswordManager::addPassword(const std::string& service, const SecretString
     }
 
     vault_.metadata.updated_at = now;
-    file_store_.save(vault_);
+    try { file_store_.save(vault_); }
+    catch (...) { vault_ = std::move(previous); throw; }
 }
 
 SecretString PasswordManager::getPassword(const std::string& service) const {
     std::lock_guard<std::mutex> lock(data_mutex_);
     const vault::Entry* entry = findPasswordEntry(service);
     if (!entry) {
-        return SecretString();
+        return {};
     }
 
     const vault::Field* field = findPasswordField(*entry);
     if (!field) {
-        return SecretString();
+        return {};
     }
 
     SecretString out;
@@ -128,9 +132,11 @@ bool PasswordManager::deletePassword(const std::string& service) {
         return false;
     }
 
+    auto previous = vault_;
     vault_.entries.erase(it);
     vault_.metadata.updated_at = vault::nowEpochSeconds();
-    file_store_.save(vault_);
+    try { file_store_.save(vault_); }
+    catch (...) { vault_ = std::move(previous); throw; }
     return true;
 }
 
@@ -215,14 +221,14 @@ const vault::Entry* PasswordManager::findPasswordEntry(const std::string& servic
 }
 
 vault::Field* PasswordManager::findPasswordField(vault::Entry& entry) {
-    const auto it = std::find_if(entry.fields.begin(), entry.fields.end(), [](const vault::Field& field) {
+    const auto it = std::ranges::find_if(entry.fields, [](const vault::Field& field) {
         return field.key == "password";
     });
     return (it == entry.fields.end()) ? nullptr : &(*it);
 }
 
-const vault::Field* PasswordManager::findPasswordField(const vault::Entry& entry) const {
-    const auto it = std::find_if(entry.fields.begin(), entry.fields.end(), [](const vault::Field& field) {
+const vault::Field* PasswordManager::findPasswordField(const vault::Entry& entry) {
+    const auto it = std::ranges::find_if(entry.fields, [](const vault::Field& field) {
         return field.key == "password";
     });
     return (it == entry.fields.end()) ? nullptr : &(*it);

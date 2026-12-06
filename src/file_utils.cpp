@@ -1,93 +1,94 @@
 #include "file_utils.hpp"
+#include "vault_types.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
-namespace {
-void restrictToOwnerReadWrite(const std::string& filename) {
-    std::error_code ec;
-    std::filesystem::permissions(
-        filename,
-        std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-        std::filesystem::perm_options::replace,
-        ec);
-}
-
-void writeBytes(const std::string& filename, const unsigned char* data, const std::size_t size) {
-    std::ofstream file(filename, std::ios::binary);
-    if (!file) {
-        throw std::runtime_error("Failed to open : " + filename);
-    }
-
-    const auto* p = reinterpret_cast<const char*>(data);
-    std::size_t remainingLen = size;
-
-    std::streamsize streamSizeLimit = std::numeric_limits<std::streamsize>::max();
-    const auto chunk = static_cast<std::size_t>(streamSizeLimit);
-
-    while (remainingLen > 0) {
-        const std::size_t chunkSize = std::min(remainingLen, chunk);
-        file.write(p, static_cast<std::streamsize>(chunkSize));
-        if (!file) {
-            throw std::runtime_error("Failed to write to : " + filename);
-        }
-
-        p += chunkSize;
-        remainingLen -= chunkSize;
-    }
-
-    file.flush();
-    if (!file) {
-        throw std::runtime_error("Failed to flush into : " + filename);
-    }
-
-    file.close();
-    restrictToOwnerReadWrite(filename);
-}
-}
-
-void FileUtils::writeFile(const std::string& filename, const std::string& content) {
-    writeBytes(
-        filename,
-        reinterpret_cast<const unsigned char*>(content.data()),
-        content.size());
-}
-
-void FileUtils::writeFile(const std::string& filename, const std::vector<unsigned char>& content) {
-    const unsigned char* data = content.empty() ? nullptr : content.data();
-    writeBytes(filename, data, content.size());
-}
-
 void FileUtils::writeFileAtomic(const std::string& filename, const std::vector<unsigned char>& content) {
-    const std::filesystem::path targetPath(filename);
-    const std::filesystem::path parent = targetPath.parent_path();
-    const std::string tempName = targetPath.filename().string() + ".tmp";
-    const std::filesystem::path tempPath = parent.empty() ? std::filesystem::path(tempName) : parent / tempName;
+    namespace fs = std::filesystem;
+    const fs::path target(filename);
+    const fs::path temp = target.parent_path() / (target.filename().string() + "." + vault::generateIdHex() + ".tmp");
 
-    // Remove stale temp files from interrupted previous writes.
-    std::error_code ec;
-    std::filesystem::remove(tempPath, ec);
+// We use win32 functions when possible as std::filesystem doesn't provide us with
+// enough to ensure full atomic file writes on Windows.
+#ifdef _WIN32
 
-    writeFile(tempPath.string(), content);
+    HANDLE file = CreateFileW(temp.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+        );
+    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create temporary file.");
 
-    ec.clear();
-    std::filesystem::rename(tempPath, targetPath, ec);
-    if (ec) {
-        std::filesystem::remove(tempPath, ec);
-        throw std::runtime_error("Atomic rename failed for: " + filename);
+    bool ok = true;
+    size_t offset = 0;
+
+    while (ok && offset < content.size()) {
+        DWORD bytesWritten = 0;
+        const auto chunk = static_cast<DWORD>(std::min<size_t>(content.size() - offset, 1u << 20));
+
+        ok = WriteFile(file,
+            content.data() + offset,
+            chunk,
+            &bytesWritten,
+            nullptr) && bytesWritten > 0;
+
+        offset += bytesWritten;
     }
+
+    ok = ok && FlushFileBuffers(file);
+    if (const bool closed = CloseHandle(file);
+        !ok ||
+        !closed ||
+        !MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+            ) {
+        DeleteFileW(temp.c_str());
+        throw std::runtime_error("Cannot replace file, please check file permissions and disk space.");
+    }
+#else
+    int fileDescriptor = ::open(temp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fileDescriptor < 0) throw std::runtime_error("Cannot create temporary file.");
+
+    size_t offset = 0;
+    while (offset < content.size()) {
+        ssize_t bytesWritten = ::write(fileDescriptor,
+            content.data() + offset,
+            content.size() - offset);
+
+        if (bytesWritten < 0 && errno == EINTR) continue;
+        if (bytesWritten <= 0) break;
+        offset += static_cast<size_t>(bytesWritten);
+    }
+
+    bool ok = offset == content.size() && ::fsync(fileDescriptor) == 0;
+    const bool closed = ::close(fileDescriptor) == 0;
+
+    if (!ok || !closed || ::rename(temp.c_str(), target.c_str()) != 0) {
+        ::unlink(temp.c_str());
+        throw std::runtime_error("Cannot publish file. Check permissions and disk space.");
+    }
+
+    const auto parent = target.has_parent_path() ? target.parent_path() : fs::path(".");
+    int dir = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dir >= 0) { ::fsync(dir); ::close(dir); }
+#endif
 }
 
-/**
- * there is no sanitisation of the file. Since this is a local password manager this is okay, however if I were to
- * anything that contained untrusted inputs, sanitisation would be *needed*.
- */
 std::string FileUtils::readFile(const std::string& filename) {
-    if (!fileExists(filename)) {
+    if (!std::filesystem::exists(filename)) {
         throw std::runtime_error("File does not exist: " + filename);
     }
 
@@ -95,14 +96,10 @@ std::string FileUtils::readFile(const std::string& filename) {
     if (!file) {
         throw std::runtime_error("Failed to read from: " + filename);
     }
+
     return{
         (std::istreambuf_iterator(file)),
         std::istreambuf_iterator<char>()};
-}
-
-// this exists as a wrapper to port old code, used to use custom logic.
-bool FileUtils::fileExists(const std::string& filename) {
-    return std::filesystem::exists(filename);
 }
 
 std::vector<unsigned char> FileUtils::readFileBytes(const std::string& filename) {
